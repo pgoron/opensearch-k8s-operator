@@ -589,6 +589,26 @@ nodePools:
           - ReadWriteOnce
 ```
 
+##### Delete PVCs on scale-down
+
+By default, Kubernetes retains PVCs when a node pool shrinks. To delete the PVC of each removed replica, set `deleteOnScaleDown` on that pool. Preserve any existing storage class and access modes.
+
+```yaml
+nodePools:
+  - component: data
+    replicas: 3
+    roles: ["data"]
+    persistence:
+      pvc:
+        deleteOnScaleDown: true
+```
+
+**Data loss risk.** Depending on the reclaim policy, deleting a PVC can also delete the backing volume. Make sure the remaining nodes can hold the data and enable SmartScaler to drain shards before reducing replicas.
+
+This option uses the Kubernetes [StatefulSet PVC retention policy](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention), stable since Kubernetes 1.32. It sets `whenScaled: Delete` and `whenDeleted: Retain`. Direct StatefulSet deletion therefore retains claims. Removing a pool from the cluster spec scales it to zero first, so the scale-down policy applies to every replica, including the last one.
+
+Before removing a pool, verify the policy on the live StatefulSet. The operator cannot read new settings from a pool that is already absent from the spec. It does not scan for or delete previously orphaned PVCs.
+
 #### EmptyDir
 
 If you do not want to use persistent storage you can use the `emptyDir` option. Beware that this can lead to data loss, so you should only use this option for testing, or for data that is otherwise persisted.

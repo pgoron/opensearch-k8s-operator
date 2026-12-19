@@ -79,7 +79,7 @@ func NewSTSForNodePool(
 			ObjectMeta: metav1.ObjectMeta{Name: "data"},
 			Spec: corev1.PersistentVolumeClaimSpec{
 				AccessModes: func() []corev1.PersistentVolumeAccessMode {
-					if node.Persistence == nil {
+					if node.Persistence == nil || len(node.Persistence.PVC.AccessModes) == 0 {
 						return []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
 					}
 					return node.Persistence.PVC.AccessModes
@@ -547,6 +547,13 @@ func NewSTSForNodePool(
 			}(),
 			ServiceName: cr.Spec.General.ServiceName,
 		},
+	}
+
+	if node.Persistence != nil && node.Persistence.PVC != nil && node.Persistence.PVC.DeleteOnScaleDown {
+		sts.Spec.PersistentVolumeClaimRetentionPolicy = &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+			WhenScaled:  appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+			WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+		}
 	}
 
 	// Append additional config to env vars

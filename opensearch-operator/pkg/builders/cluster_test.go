@@ -10,6 +10,7 @@ import (
 	"github.com/Opster/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -325,6 +326,27 @@ var _ = Describe("Builders", func() {
 			Expect(result.Spec.Template.Spec.SecurityContext).To(Equal(podSecurityContext))
 			Expect(result.Spec.Template.Spec.Containers[0].SecurityContext).To(Equal(securityContext))
 		})
+		It("retains PVCs by default and allows deletion only on scale-down", func() {
+			cluster := ClusterDescWithVersion("2.2.1")
+			pool := opsterv1.NodePool{Component: "data", Replicas: 3}
+			build := func() *appsv1.StatefulSet {
+				return NewSTSForNodePool("foobar", &cluster, pool, "foobar", nil, nil, nil)
+			}
+			defaults := build()
+			Expect(defaults.Spec.PersistentVolumeClaimRetentionPolicy).To(BeNil())
+			pool.Persistence = &opsterv1.PersistenceConfig{}
+			pool.Persistence.PVC = &opsterv1.PVCSource{}
+			Expect(build().Spec.PersistentVolumeClaimRetentionPolicy).To(BeNil())
+
+			pool.Persistence.PVC.DeleteOnScaleDown = true
+			sts := build()
+			Expect(sts.Spec.VolumeClaimTemplates).To(Equal(defaults.Spec.VolumeClaimTemplates))
+			Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy).To(Equal(&appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+				WhenScaled:  appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+				WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+			}))
+		})
+
 		It("should use default storageclass if not specified", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
 			nodePool := opsterv1.NodePool{

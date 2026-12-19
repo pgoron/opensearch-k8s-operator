@@ -5754,6 +5754,9 @@ spec:
                               items:
                                 type: string
                               type: array
+                            deleteOnScaleDown:
+                              description: DeleteOnScaleDown deletes the PVC of each scaled-down replica.
+                              type: boolean
                             storageClass:
                               type: string
                           type: object

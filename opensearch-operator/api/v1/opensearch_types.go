@@ -138,8 +138,10 @@ type PersistenceSource struct {
 }
 
 type PVCSource struct {
-	StorageClassName string                              `json:"storageClass,omitempty"`
-	AccessModes      []corev1.PersistentVolumeAccessMode `json:"accessModes,omitempty"`
+	// DeleteOnScaleDown deletes the PVC of each scaled-down replica.
+	DeleteOnScaleDown bool                                `json:"deleteOnScaleDown,omitempty"`
+	StorageClassName  string                              `json:"storageClass,omitempty"`
+	AccessModes       []corev1.PersistentVolumeAccessMode `json:"accessModes,omitempty"`
 }
 
 // ConfMgmt defines which additional services will be deployed
