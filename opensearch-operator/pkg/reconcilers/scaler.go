@@ -3,7 +3,7 @@ package reconcilers
 import (
 	"context"
 	"fmt"
-	"k8s.io/utils/ptr"
+	"sort"
 	"time"
 
 	opsterv1 "github.com/Opster/opensearch-k8s-operator/opensearch-operator/api/v1"
@@ -14,7 +14,11 @@ import (
 	"github.com/Opster/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/util"
 	"github.com/cisco-open/operator-tools/pkg/reconciler"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -50,153 +54,146 @@ func NewScalerReconciler(
 }
 
 func (r *ScalerReconciler) Reconcile() (ctrl.Result, error) {
-	requeue := false
-	results := &reconciler.CombinedResult{}
-	var err error
-	for _, nodePool := range r.instance.Spec.NodePools {
-		requeue, err = r.reconcileNodePool(&nodePool)
-		if err != nil {
-			results.Combine(&ctrl.Result{Requeue: requeue, RequeueAfter: 1 * time.Second}, err)
+	sets, err := r.client.ListStatefulSets(client.InNamespace(r.instance.Namespace),
+		client.MatchingLabels{helpers.ClusterLabel: r.instance.Name})
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Removed pools follow the same scale-down path, with a target of zero.
+	desired := make(map[string]int32)
+	for _, pool := range r.instance.Spec.NodePools {
+		desired[pool.Component] = pool.Replicas
+	}
+	active := make(map[string]bool)
+	for _, status := range r.instance.Status.ComponentsStatus {
+		if status.Component == "Scaler" && status.Status != "Running" {
+			active[status.Description] = true
 		}
 	}
-	results.Combine(&ctrl.Result{Requeue: requeue, RequeueAfter: 1 * time.Second}, nil)
-
-	// Clean up old node pools
-	r.cleanupStatefulSets(results)
-
-	return results.Result, results.Err
+	// Allow scale-ups to supply capacity even when another pool is blocked.
+	// Finish any outstanding drain or termination before starting another.
+	priority := func(sts appsv1.StatefulSet) int {
+		component := sts.Labels[helpers.NodePoolLabel]
+		if !active[component] && desired[component] > ptr.Deref(sts.Spec.Replicas, 1) {
+			return 0
+		}
+		if active[component] || sts.Status.Replicas > ptr.Deref(sts.Spec.Replicas, 1) {
+			return 1
+		}
+		return 2
+	}
+	sort.Slice(sets.Items, func(i, j int) bool {
+		a, b := sets.Items[i], sets.Items[j]
+		x, y := priority(a), priority(b)
+		if x != y {
+			return x < y
+		}
+		return a.Name < b.Name
+	})
+	for _, sts := range sets.Items {
+		component := sts.Labels[helpers.NodePoolLabel]
+		if component == "" || sts.Name != builders.StsName(r.instance, &opsterv1.NodePool{Component: component}) || sts.DeletionTimestamp != nil {
+			continue
+		}
+		target, present := desired[component]
+		requeue, err := r.reconcileNodePool(sts, component, target)
+		if err != nil || requeue {
+			return ctrl.Result{Requeue: true, RequeueAfter: 10 * time.Second}, err
+		}
+		if !present && ptr.Deref(sts.Spec.Replicas, 1) == 0 && sts.Status.Replicas == 0 {
+			_, err := r.client.ReconcileResource(&sts, reconciler.StateAbsent)
+			return ctrl.Result{Requeue: true, RequeueAfter: time.Second}, err
+		}
+	}
+	return ctrl.Result{}, nil
 }
 
-func (r *ScalerReconciler) reconcileNodePool(nodePool *opsterv1.NodePool) (bool, error) {
+func (r *ScalerReconciler) reconcileNodePool(sts appsv1.StatefulSet, component string, target int32) (bool, error) {
 	lg := log.FromContext(r.ctx)
-	namespace := r.instance.Namespace
-	sts_name := builders.StsName(r.instance, nodePool)
-	annotations := map[string]string{"cluster-name": r.instance.GetName()}
-	currentSts, err := r.client.GetStatefulSet(sts_name, namespace)
-	if err != nil {
-		return false, err
-	}
+	replicas := ptr.Deref(sts.Spec.Replicas, 1)
+	status, found := helpers.FindFirstPartial(r.instance.Status.ComponentsStatus,
+		opsterv1.ComponentStatus{Component: "Scaler", Description: component},
+		helpers.GetByDescriptionAndComponent)
 
-	componentStatus := opsterv1.ComponentStatus{
-		Component:   "Scaler",
-		Status:      "Running",
-		Description: nodePool.Component,
+	// Recover if updating the StatefulSet succeeded but writing Waiting failed.
+	if status.Status == "Drained" && len(status.Conditions) > 0 && status.Conditions[0] == helpers.ReplicaHostName(sts, replicas) {
+		status.Status = "Waiting"
 	}
-	comp := r.instance.Status.ComponentsStatus
-	currentStatus, found := helpers.FindFirstPartial(comp, componentStatus, helpers.GetByDescriptionAndComponent)
-
-	if currentStatus.Status == "Waiting" {
-		if currentSts.Status.ReadyReplicas != *currentSts.Spec.Replicas {
-			// pods are coming up or getting deleted, continue to wait
-			lg.Info(fmt.Sprintf("Group-%s . waiting to have correct number of readyPods %d/%d to continue scaling", nodePool.Component, currentSts.Status.ReadyReplicas, *currentSts.Spec.Replicas))
+	if status.Status == "Waiting" {
+		// ReadyReplicas alone can match while the removed pod is still terminating.
+		if sts.Status.Replicas != replicas || sts.Status.ReadyReplicas != replicas {
 			return true, nil
 		}
-
-		if r.instance.Spec.ConfMgmt.SmartScaler {
-			// stable point reached during down scale, remove previous node from exclusion
-			err := r.cleanupExclusionList(currentSts, nodePool.Component)
-			if err != nil {
-				lg.Error(err, "failed to cleanup exclusion list")
+		removedPod := helpers.ReplicaHostName(sts, replicas)
+		_, err := r.client.GetPod(removedPod, sts.Namespace)
+		if !apierrors.IsNotFound(err) {
+			return true, err
+		}
+		if len(status.Conditions) > 0 || r.instance.Spec.ConfMgmt.SmartScaler {
+			if err := r.cleanupExclusionListForPod(removedPod, component); err != nil {
 				return true, err
 			}
 		}
+		return true, r.clearScaleStatus(status)
+	}
 
-		// Change the status to running and reconcile again
-		componentStatus.Status = "Running"
-		err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opsterv1.OpenSearchCluster) {
-			instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
-		})
-		if err != nil {
-			lg.Error(err, "failed to update status")
-			return false, err
-		}
-		lg.Info(fmt.Sprintf("Group-%s . resuming scaling", nodePool.Component))
+	if sts.Status.Replicas > replicas {
 		return true, nil
 	}
 
-	desireReplicaDiff := *currentSts.Spec.Replicas - nodePool.Replicas
-	if desireReplicaDiff == 0 {
-		// If a scaling operation was started before for this nodePool
+	if replicas <= target {
 		if found {
-			err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opsterv1.OpenSearchCluster) {
-				if currentSts.Status.ReadyReplicas != nodePool.Replicas {
-					// Change the status to waiting while the pods are coming up or getting deleted
-					componentStatus.Status = "Waiting"
-					instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
-				} else {
-					// Scaling operation is completed, remove the status
-					instance.Status.ComponentsStatus = helpers.RemoveIt(currentStatus, instance.Status.ComponentsStatus)
+			// A spec change can cancel a drain before the replica count changes.
+			if replicas > 0 && (status.Status == "Excluded" || status.Status == "Drained") {
+				if err := r.cleanupExclusionListForPod(helpers.ReplicaHostName(sts, replicas-1), component); err != nil {
+					return true, err
 				}
-			})
-			if err != nil {
-				lg.Error(err, "failed to update status")
-				return false, err
 			}
+			return true, r.clearScaleStatus(status)
+		}
+		if replicas < target {
+			return r.increaseOneNode(sts, component)
 		}
 		return false, nil
 	}
 
-	// Check for 'Running' status as we set it to indicate the scaling operation has begun
-	// Also the status is set to 'Running' if it fails to exclude node for some reason
-	if !found || currentStatus.Status == "Running" {
-		// Change the status to running, to indicate that a scaling operation for this nodePool has started
-		err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opsterv1.OpenSearchCluster) {
-			instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
-		})
-		if err != nil {
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to update status")
-			lg.Error(err, "failed to update status")
+	if status.Status == "Excluded" {
+		return true, r.drainNode(status, sts, component)
+	}
+
+	if status.Status != "Drained" {
+		safe, err := r.isScaleDownSafe()
+		if err != nil || !safe {
+			lg.Info("Waiting for green cluster health before scaling down", "pool", component)
 			return true, err
 		}
-
-		if desireReplicaDiff > 0 {
-			isSafe, err := r.isScaleDownSafe()
-			if err != nil {
-				r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to determine if cluster is green")
-				lg.Error(err, "failed to get cluster state")
-				return true, err
-			}
-
-			if !isSafe {
-				lg.Info(fmt.Sprintf("Group-%s . delaying scale down - cluster is not in good shape", nodePool.Component))
-				return true, nil
-			}
-
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Starting to scaling")
-			if !r.instance.Spec.ConfMgmt.SmartScaler {
-				lg.Info(fmt.Sprintf("SmartScaler is disabled, removing nodes from nodegroup %s without draining", nodePool.Component))
-				requeue, err := r.decreaseOneNode(currentStatus, currentSts, nodePool.Component, r.instance.Spec.ConfMgmt.SmartScaler)
-				r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Notice - your SmartScaler is not enabled")
-				r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Starting to decrease node")
-				return requeue, err
-			}
-
-			err = r.excludeNode(currentStatus, currentSts, nodePool.Component)
-			return true, err
-
-		}
-		if desireReplicaDiff < 0 {
-			requeue, err := r.increaseOneNode(currentSts, nodePool.Component)
-			return requeue, err
-		}
 	}
-	if currentStatus.Status == "Excluded" {
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Start to Exclude %s/%s", r.instance.Namespace, r.instance.Name)
-		err := r.drainNode(currentStatus, currentSts, nodePool.Component)
-		return true, err
-	}
-	if currentStatus.Status == "Drained" {
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Start to Drain %s/%s", r.instance.Namespace, r.instance.Name)
 
-		requeue, err := r.decreaseOneNode(currentStatus, currentSts, nodePool.Component, r.instance.Spec.ConfMgmt.SmartScaler)
-		return requeue, err
+	// A dry-run does not reserve the disruption budget. Check before exclusion
+	// and again on the later reconciliation that reduces the replica count.
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: helpers.ReplicaHostName(sts, replicas-1), Namespace: sts.Namespace,
+	}}
+	if err := r.client.DryRunEvictPod(pod); err != nil {
+		lg.Info("Scale-down eviction dry-run failed, will retry", "pod", pod.Name, "reason", err.Error())
+		return true, nil
 	}
-	return false, nil
+	if r.instance.Spec.ConfMgmt.SmartScaler && status.Status != "Drained" {
+		return true, r.excludeNode(status, sts, component)
+	}
+	return r.decreaseOneNode(status, sts, component)
+}
+
+func (r *ScalerReconciler) clearScaleStatus(status opsterv1.ComponentStatus) error {
+	return r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opsterv1.OpenSearchCluster) {
+		instance.Status.ComponentsStatus = helpers.RemoveIt(status, instance.Status.ComponentsStatus)
+	})
 }
 
 func (r *ScalerReconciler) increaseOneNode(currentSts appsv1.StatefulSet, nodePoolGroupName string) (bool, error) {
 	lg := log.FromContext(r.ctx)
-	*currentSts.Spec.Replicas++
+	currentSts.Spec.Replicas = ptr.To(ptr.Deref(currentSts.Spec.Replicas, 1) + 1)
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
 	lastReplicaNodeName := helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas)
 	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Start increaseing node %s on %s ", lastReplicaNodeName, nodePoolGroupName)
@@ -210,9 +207,9 @@ func (r *ScalerReconciler) increaseOneNode(currentSts appsv1.StatefulSet, nodePo
 	return false, nil
 }
 
-func (r *ScalerReconciler) decreaseOneNode(currentStatus opsterv1.ComponentStatus, currentSts appsv1.StatefulSet, nodePoolGroupName string, smartDecrease bool) (bool, error) {
+func (r *ScalerReconciler) decreaseOneNode(currentStatus opsterv1.ComponentStatus, currentSts appsv1.StatefulSet, nodePoolGroupName string) (bool, error) {
 	lg := log.FromContext(r.ctx)
-	*currentSts.Spec.Replicas--
+	currentSts.Spec.Replicas = ptr.To(ptr.Deref(currentSts.Spec.Replicas, 1) - 1)
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
 	lastReplicaNodeName := helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas)
 	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Start to decreaseing node %s on %s ", lastReplicaNodeName, nodePoolGroupName)
@@ -224,24 +221,16 @@ func (r *ScalerReconciler) decreaseOneNode(currentStatus opsterv1.ComponentStatu
 	}
 	lg.Info(fmt.Sprintf("Group: %s, Removed node %s", nodePoolGroupName, lastReplicaNodeName))
 	err = r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opsterv1.OpenSearchCluster) {
-		if smartDecrease {
-			// switch state machine to Waiting state as we need to wait for node to be effectively down to remove it from exclusion list
-			componentStatus := opsterv1.ComponentStatus{
-				Component:   "Scaler",
-				Status:      "Waiting",
-				Description: nodePoolGroupName,
-			}
-			instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
-		} else {
-			instance.Status.ComponentsStatus = helpers.RemoveIt(currentStatus, instance.Status.ComponentsStatus)
-		}
+		waiting := currentStatus
+		waiting.Status = "Waiting"
+		instance.Status.ComponentsStatus = helpers.Replace(currentStatus, waiting, instance.Status.ComponentsStatus)
 	})
 	if err != nil {
 		lg.Error(err, "failed to update status")
 		return false, err
 	}
 
-	return smartDecrease, err
+	return true, nil
 }
 
 func (r *ScalerReconciler) isScaleDownSafe() (bool, error) {
@@ -265,10 +254,9 @@ func (r *ScalerReconciler) isScaleDownSafe() (bool, error) {
 	return true, nil
 }
 
-func (r *ScalerReconciler) cleanupExclusionList(currentSts appsv1.StatefulSet, nodePoolGroupName string) error {
+func (r *ScalerReconciler) cleanupExclusionListForPod(lastReplicaNodeName, nodePoolGroupName string) error {
 	lg := log.FromContext(r.ctx)
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
-	lastReplicaNodeName := helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas)
 
 	clusterClient, err := util.CreateClientForCluster(r.client, r.ctx, r.instance, r.osClientTransport)
 	if err != nil {
@@ -354,6 +342,9 @@ func (r *ScalerReconciler) drainNode(currentStatus opsterv1.ComponentStatus, cur
 		return err
 	}
 	nodeNotEmpty, err := services.HasShardsOnNode(clusterClient, lastReplicaNodeName)
+	if err != nil {
+		return err
+	}
 	if nodeNotEmpty {
 		lg.Info(fmt.Sprintf("Group: %s, Waiting for node %s to drain", nodePoolGroupName, lastReplicaNodeName))
 		return err
@@ -362,6 +353,7 @@ func (r *ScalerReconciler) drainNode(currentStatus opsterv1.ComponentStatus, cur
 	componentStatus := opsterv1.ComponentStatus{
 		Component:   "Scaler",
 		Status:      "Drained",
+		Conditions:  []string{lastReplicaNodeName},
 		Description: nodePoolGroupName,
 	}
 	lg.Info(fmt.Sprintf("Group: %s, Node %s is drained", nodePoolGroupName, lastReplicaNodeName))
@@ -374,87 +366,4 @@ func (r *ScalerReconciler) drainNode(currentStatus opsterv1.ComponentStatus, cur
 		return err
 	}
 	return err
-}
-
-func (r *ScalerReconciler) cleanupStatefulSets(result *reconciler.CombinedResult) {
-	stsList, err := r.client.ListStatefulSets(client.InNamespace(r.instance.Namespace),
-		client.MatchingLabels{helpers.ClusterLabel: r.instance.Name})
-	if err != nil {
-		result.Combine(&ctrl.Result{}, err)
-		return
-	}
-
-	for _, sts := range stsList.Items {
-		if !builders.STSInNodePools(sts, r.instance.Spec.NodePools) {
-			result.Combine(r.removeStatefulSet(sts))
-		}
-	}
-}
-
-func (r *ScalerReconciler) removeStatefulSet(sts appsv1.StatefulSet) (*ctrl.Result, error) {
-	lg := log.FromContext(r.ctx)
-	lg.Info(fmt.Sprintf("Removing statefulset: %s", sts.Name))
-
-	hasNoNodeToDrain := ptr.Deref(sts.Spec.Replicas, 1) == 0
-	if !r.instance.Spec.ConfMgmt.SmartScaler || hasNoNodeToDrain {
-		return r.client.ReconcileResource(&sts, reconciler.StateAbsent)
-	}
-
-	// Gracefully remove nodes
-	annotations := map[string]string{"cluster-name": r.instance.GetName()}
-	clusterClient, err := util.CreateClientForCluster(r.client, r.ctx, r.instance, r.osClientTransport)
-	if err != nil {
-		lg.Error(err, "failed to create os client")
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to create os client")
-		return nil, err
-	}
-	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Finished os client for scaling ")
-
-	workingOrdinal := ptr.Deref(sts.Spec.Replicas, 1) - 1
-	lastReplicaNodeName := helpers.ReplicaHostName(sts, workingOrdinal)
-	_, err = services.AppendExcludeNodeHost(clusterClient, lastReplicaNodeName)
-	if err != nil {
-		lg.Error(err, fmt.Sprintf("failed to exclude node %s", lastReplicaNodeName))
-		return nil, err
-	}
-
-	nodeNotEmpty, err := services.HasShardsOnNode(clusterClient, lastReplicaNodeName)
-	if err != nil {
-		lg.Error(err, "failed to check shards on node")
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to check shards on node")
-		return nil, err
-	}
-
-	if nodeNotEmpty {
-		lg.Info(fmt.Sprintf("Waiting for shards to drain from node %s", lastReplicaNodeName))
-		return &ctrl.Result{
-			Requeue:      true,
-			RequeueAfter: 15 * time.Second,
-		}, nil
-	}
-
-	if workingOrdinal == 0 {
-		result, err := r.client.ReconcileResource(&sts, reconciler.StateAbsent)
-		if err != nil {
-			return result, err
-		}
-		_, err = services.RemoveExcludeNodeHost(clusterClient, lastReplicaNodeName)
-		if err != nil {
-			lg.Error(err, fmt.Sprintf("failed to remove node exclusion for %s", lastReplicaNodeName))
-		}
-		return result, err
-	}
-
-	sts.Spec.Replicas = &workingOrdinal
-	result, err := r.client.ReconcileResource(&sts, reconciler.StatePresent)
-	if err != nil {
-		return result, err
-	}
-
-	_, err = services.RemoveExcludeNodeHost(clusterClient, lastReplicaNodeName)
-	if err != nil {
-		lg.Error(err, fmt.Sprintf("failed to remove node exclusion for %s", lastReplicaNodeName))
-	}
-	r.recorder.AnnotatedEventf(r.instance, annotations, "Noraml", "Scaler", "Finished scaling")
-	return result, err
 }
